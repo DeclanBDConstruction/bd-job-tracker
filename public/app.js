@@ -46,6 +46,14 @@ const money = (n) => '£' + (Number(n) || 0).toLocaleString('en-GB', { minimumFr
 const slug = (s) => String(s || '').toLowerCase().replace(/\s+/g, '-');
 const truncate = (s, n) => (s && s.length > n ? s.slice(0, n - 1) + '…' : (s || ''));
 
+// Shared Current/Past split for a list of job assignments - "current" means not yet marked
+// done (see setJobAssignmentCompleted), regardless of start/end date, same as everywhere
+// else in this app nothing moves on a timer alone. Used by the Home dashboard, the operative
+// dashboard card and the My Assignments tab so a future fix to this logic only has to happen
+// once instead of being copy-pasted in three places and missed in one of them.
+const currentAssignments = (list) => list.filter((a) => !a.completed).sort((a, b) => a.startDate.localeCompare(b.startDate));
+const pastAssignments = (list) => list.filter((a) => a.completed).sort((a, b) => b.startDate.localeCompare(a.startDate));
+
 // Non-blocking replacement for alert() - errors and success confirmations both surface here
 // instead of a blocking browser popup, colour-coded so the two are never confused. Falls back
 // to alert() if the container isn't in the DOM for some reason, so a call site is never
@@ -699,6 +707,44 @@ document.getElementById('mfaModalCloseBtn').addEventListener('click', () => {
   document.getElementById('mfaModal').hidden = true;
 });
 
+document.getElementById('passwordSettingsBtn').addEventListener('click', () => {
+  document.getElementById('changePasswordForm').reset();
+  document.getElementById('changePasswordError').hidden = true;
+  document.getElementById('passwordModal').hidden = false;
+});
+
+document.getElementById('passwordModalCloseBtn').addEventListener('click', () => {
+  document.getElementById('passwordModal').hidden = true;
+});
+
+document.getElementById('changePasswordForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  const errorEl = document.getElementById('changePasswordError');
+  errorEl.hidden = true;
+  if (!checkFormValidity(form, errorEl)) return;
+  const newPassword = document.getElementById('newPasswordInput').value;
+  if (newPassword !== document.getElementById('confirmNewPasswordInput').value) {
+    errorEl.textContent = 'New password and confirmation do not match.';
+    errorEl.hidden = false;
+    return;
+  }
+  try {
+    await api('/api/users/me/password', {
+      method: 'PUT',
+      body: JSON.stringify({
+        currentPassword: document.getElementById('currentPasswordInput').value,
+        newPassword,
+      }),
+    });
+    document.getElementById('passwordModal').hidden = true;
+    toast('Password changed.', 'success');
+  } catch (err) {
+    errorEl.textContent = err.message;
+    errorEl.hidden = false;
+  }
+});
+
 // ---------- Tabs ----------
 
 function closeTabGroups() {
@@ -789,6 +835,17 @@ document.querySelectorAll('.tab-group-btn').forEach((btn) => {
 });
 
 document.addEventListener('click', () => closeTabGroups());
+
+// A dropdown left open while the viewport changes (device rotation, or resizing a desktop
+// window past the 720px breakpoint) would otherwise keep the fixed top/left computed at
+// open-time, which can end up stale or off-screen - recompute it live, or just close it once
+// it's wide enough that positionTabGroupMenu no longer applies fixed positioning at all.
+window.addEventListener('resize', () => {
+  const openGroup = document.querySelector('.tab-group.open');
+  if (!openGroup) return;
+  if (window.innerWidth > 720) { closeTabGroups(); return; }
+  positionTabGroupMenu(openGroup);
+});
 
 document.getElementById('logoHomeBtn').addEventListener('click', () => goToTab('home'));
 
@@ -3172,18 +3229,44 @@ function costingNewLineRowHtml(idPrefix) {
   // Amounts (comma-separated, summed) covers several invoices/costs making up one line, but
   // for the common case of just one price, typing it straight into a Unit Price box is more
   // direct - see wireAddLine, which uses this instead of Amounts when it's filled in.
-  // Markup £/Total stay placeholders since they're only ever computed off a saved line.
+  // Markup £/Total start as placeholders and get filled in live as you type - see
+  // wireAddLineLivePreview - so there's a way to sanity-check the numbers before saving.
   return `
     <tr class="costing-new-line-row">
       <td><input type="text" id="costingNew${idPrefix}Desc" placeholder="Description"></td>
       <td><input type="text" id="costingNew${idPrefix}Amounts" placeholder="e.g. 120, 45.50"></td>
       <td><input type="number" id="costingNew${idPrefix}UnitPrice" placeholder="e.g. 150.00" min="0" step="0.01"></td>
       <td><input type="number" id="costingNew${idPrefix}Markup" value="30" min="0" step="1"></td>
-      <td class="costing-new-line-computed">—</td>
-      <td class="costing-new-line-computed">—</td>
+      <td class="costing-new-line-computed" id="costingNew${idPrefix}MarkupPreview">—</td>
+      <td class="costing-new-line-computed" id="costingNew${idPrefix}TotalPreview">—</td>
       <td class="row-actions"><button type="button" id="costingAdd${idPrefix}Btn" class="primary">+ Add Line</button></td>
     </tr>
   `;
+}
+
+// Mirrors rowToCostingLine's arithmetic server-side (db.js) just for the add-line row's live
+// preview: unit price sums whatever amounts are numeric (a direct Unit Price entry counts as
+// the one amount, same substitution wireAddLine does on submit), markup applies to that, and
+// non-numeric/empty entries are excluded rather than treated as zero.
+function wireAddLineLivePreview(idPrefix) {
+  const amountsInput = document.getElementById(`costingNew${idPrefix}Amounts`);
+  const unitPriceInput = document.getElementById(`costingNew${idPrefix}UnitPrice`);
+  const markupInput = document.getElementById(`costingNew${idPrefix}Markup`);
+  const markupPreview = document.getElementById(`costingNew${idPrefix}MarkupPreview`);
+  const totalPreview = document.getElementById(`costingNew${idPrefix}TotalPreview`);
+
+  const update = () => {
+    const rawAmounts = unitPriceInput.value.trim()
+      ? [unitPriceInput.value.trim()]
+      : amountsInput.value.split(',').map((s) => s.trim()).filter(Boolean);
+    const amounts = rawAmounts.map(Number).filter((n) => !isNaN(n));
+    const unitPrice = amounts.reduce((sum, a) => sum + a, 0);
+    const markupPercent = Number(markupInput.value) || 0;
+    const markupAmount = unitPrice * (markupPercent / 100);
+    markupPreview.textContent = amounts.length ? money(markupAmount) : '—';
+    totalPreview.textContent = amounts.length ? money(unitPrice + markupAmount) : '—';
+  };
+  [amountsInput, unitPriceInput, markupInput].forEach((input) => input.addEventListener('input', update));
 }
 
 function costingSectionTableHtml(bodyId, rows, newLineRowHtml) {
@@ -3234,6 +3317,9 @@ function renderJobCostingSection(costing) {
     <h3>Materials</h3>
     ${costingSectionTableHtml('costingMaterialsBody', costing.materialsLines.map(costingLineRow).join(''), costingNewLineRowHtml('Material'))}
 
+    ${labour.totalHours === 0 && !costing.subbyLines.length && !costing.materialsLines.length
+      ? `<p class="empty-state">No hours, subcontractors or materials logged yet, so Grand Total/Profit below are just the full Quoted Price - not a real profit figure until actual costs are added.</p>`
+      : ''}
     <div class="report-summary">
       <div class="stat"><div class="label">Quoted Price</div><div class="value">${money(costing.quotedPrice)}</div></div>
       <div class="stat"><div class="label">Grand Total (cost)</div><div class="value">${money(costing.grandTotal)}</div></div>
@@ -3250,7 +3336,17 @@ function renderJobCostingSection(costing) {
           body: JSON.stringify({ hours: input.value }),
         });
         const fresh = await api(`/api/jobs/${currentDetailJobId}/costing`);
+        // Tab/blur already moved focus to whichever hours input is next (or elsewhere) before
+        // this async save resolved - the re-render below rebuilds every input from scratch,
+        // which would otherwise drop that focus to the page body and force a re-click for
+        // every single row. Re-find the same employee's input afterwards and land back on it.
+        const focused = document.activeElement;
+        const focusedUser = focused && focused.classList.contains('costing-hours-input') ? focused.dataset.user : null;
         renderJobCostingSection(fresh);
+        if (focusedUser) {
+          const next = container.querySelector(`.costing-hours-input[data-user="${focusedUser}"]`);
+          if (next) next.focus();
+        }
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -3337,6 +3433,8 @@ function renderJobCostingSection(costing) {
   }
   wireAddLine('subby', 'costingNewSubbyDesc', 'costingNewSubbyAmounts', 'costingNewSubbyUnitPrice', 'costingNewSubbyMarkup', 'costingAddSubbyBtn');
   wireAddLine('materials', 'costingNewMaterialDesc', 'costingNewMaterialAmounts', 'costingNewMaterialUnitPrice', 'costingNewMaterialMarkup', 'costingAddMaterialBtn');
+  wireAddLineLivePreview('Subby');
+  wireAddLineLivePreview('Material');
 }
 
 // ---------- Time Log viewer (admin/surveyor, read-only) ----------
@@ -3427,7 +3525,7 @@ function ramsViewHtml(rams) {
     <div class="ra-grid">${(rams.hazards || []).map(ramsHazardCardHtml).join('')}</div>
     <h3>Signed</h3>
     <p>${escapeHtml(rams.operativeName)} — ${new Date(rams.createdAt).toLocaleString('en-GB')}</p>
-    <img class="rams-signature-view" src="${rams.signatureImage}" alt="Signature">
+    <img class="rams-signature-view" src="${escapeHtml(rams.signatureImage)}" alt="Signature">
   `;
 }
 
@@ -5736,9 +5834,7 @@ function renderHomeDashboard() {
   // assignments here, not just the nearest, so this matches what they'd see on My Calendar -
   // and only appends the card at all when they actually have one, rather than cluttering
   // this already busy dashboard with an empty "no assignment" card.
-  const myUpcoming = [...state.myAssignments]
-    .filter((a) => !a.completed)
-    .sort((a, b) => a.startDate.localeCompare(b.startDate));
+  const myUpcoming = currentAssignments(state.myAssignments);
   const todaysEvents = eventsOnDate(todayStr).sort((a, b) => a.userName.localeCompare(b.userName));
   const missingRams = jobsMissingRams();
   const missingPermit = jobsMissingPermit();
@@ -5854,9 +5950,7 @@ function myAssignmentsCardHtml(assignments, todayStr) {
 // the shared Calendar - same reasoning as staff's empty dashboard above.
 function renderOperativeHomeDashboard(container) {
   const todayStr = todayDateStr();
-  const upcoming = [...state.myAssignments]
-    .filter((a) => !a.completed)
-    .sort((a, b) => a.startDate.localeCompare(b.startDate));
+  const upcoming = currentAssignments(state.myAssignments);
 
   container.innerHTML = upcoming.length
     ? myAssignmentsCardHtml(upcoming, todayStr)
@@ -5917,8 +6011,8 @@ function renderMyAssignmentsTab() {
   pastList.hidden = view !== 'past';
 
   const todayStr = todayDateStr();
-  const current = state.myAssignments.filter((a) => !a.completed).sort((a, b) => a.startDate.localeCompare(b.startDate));
-  const past = state.myAssignments.filter((a) => a.completed).sort((a, b) => b.startDate.localeCompare(a.startDate));
+  const current = currentAssignments(state.myAssignments);
+  const past = pastAssignments(state.myAssignments);
 
   document.getElementById('myAssignmentsCurrentEmpty').hidden = view !== 'current' || !!current.length;
   document.getElementById('myAssignmentsPastEmpty').hidden = view !== 'past' || !!past.length;

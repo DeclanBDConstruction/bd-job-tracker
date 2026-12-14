@@ -563,11 +563,13 @@ app.put('/api/users/:id/mfa-reset', requireAdmin, handle(async (req, res) => {
 
 // ---------- MFA (self-service) ----------
 
-app.post('/api/auth/mfa/setup', handle(async (req, res) => {
+app.post('/api/auth/mfa/setup', loginLimiter, handle(async (req, res) => {
   res.json(await db.startMfaSetup(req.user.id, req.user.email));
 }));
 
-app.post('/api/auth/mfa/confirm', handle(async (req, res) => {
+// Same throttle as the login code check - without it, a signed-in account (already past the
+// password) could hammer this endpoint guessing the 6-digit TOTP code with no backoff at all.
+app.post('/api/auth/mfa/confirm', loginLimiter, handle(async (req, res) => {
   const user = await db.confirmMfaSetup(req.user.id, req.body.code);
   db.logActivity(user, 'auth.mfa_setup', `${user.name} completed two-factor authentication setup`, 'user', user.id);
   broadcast('users');
@@ -586,6 +588,16 @@ app.get('/api/users/colors', handle(async (req, res) => {
 
 app.get('/api/profile-styles', handle(async (req, res) => {
   res.json(db.PROFILE_STYLE_OPTIONS);
+}));
+
+// Self-service password change - requires knowing the current password, so this is for
+// someone rotating a password they still have, not a "forgot password" recovery (this app
+// has no email to recover through at all; see README). Same throttle as login, since this
+// also amounts to a password guess if someone's at an already-signed-in, unlocked session.
+app.put('/api/users/me/password', loginLimiter, handle(async (req, res) => {
+  await db.changePassword(req.user.id, req.body.currentPassword, req.body.newPassword, parseCookies(req).sid);
+  db.logActivity(req.user, 'auth.password_changed', `${req.user.name} changed their password`, 'user', req.user.id);
+  res.status(204).end();
 }));
 
 app.put('/api/users/me/color', handle(async (req, res) => {
@@ -959,6 +971,11 @@ app.get('/api/jobs/:id/documents/:category/:docId/file', validateDocumentParams,
   if (['rams', 'photos', 'permit'].includes(req.params.category)) {
     res.setHeader('Content-Type', mimeForFilename(doc.originalName, data.type));
     res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+    // RAMS uploads only ever need to be an allowed extension, not a safe one - an .html
+    // file in this category renders with the viewer's real session, so sandbox strips
+    // script/form/popup capability from whatever's served here. Inert for the PDFs/images
+    // that make up the vast majority of these uploads; it only matters for HTML.
+    res.setHeader('Content-Security-Policy', 'sandbox');
   } else {
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
   }
@@ -1319,6 +1336,7 @@ app.get('/api/job-assignments/:id/rams-status/:docId/file', handle(async (req, r
   const filename = doc.originalName.replace(/[^a-zA-Z0-9_.\- ]/g, '_');
   res.setHeader('Content-Type', mimeForFilename(doc.originalName, data.type));
   res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+  res.setHeader('Content-Security-Policy', 'sandbox'); // see the matching header on the generic documents file route above
   res.send(buffer);
 }));
 
@@ -1976,7 +1994,8 @@ app.post('/api/assets/:id/mark-repaired', requireAssetsAccess, handle(async (req
 }));
 
 app.get('/api/assets/:id/qr', requireAssetsAccess, handle(async (req, res) => {
-  const asset = await db.getAsset(req.params.id);
+  const asset = await db.getAsset(req.params.id).catch(() => null);
+  if (!asset) return res.status(404).json({ error: 'Asset not found' });
   res.json({ qrDataUrl: await db.getAssetQr(asset) });
 }));
 

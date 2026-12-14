@@ -524,10 +524,12 @@ async function completeJob(id, user) {
   // otherwise have to chase a surveyor to upload a missing document just to unblock
   // completion. Surveyors still need the documents in place first.
   if (!user || user.role !== 'admin') {
-    const { data: docs, error: docErr } = await supabase.from('job_documents').select('category').eq('job_id', id);
+    const { data: docs, error: docErr } = await supabase.from('job_documents').select('category, superseded').eq('job_id', id);
     check(docErr);
     const counts = { rams: 0, drawings: 0, photos: 0, permit: 0 };
-    docs.forEach((d) => { counts[d.category] += 1; });
+    // A superseded doc (e.g. an old RAMS flagged for replacement) shouldn't satisfy the
+    // gate on its own - there must be at least one current document in the category.
+    docs.filter((d) => !d.superseded).forEach((d) => { counts[d.category] += 1; });
     const missing = REQUIRED_DOCUMENT_CATEGORIES.filter((c) => counts[c] === 0);
     if (missing.length) {
       throw new Error(`Cannot complete job: missing ${missing.map((c) => DOCUMENT_LABELS[c]).join(', ')}. Upload these documents to the job first.`);
@@ -845,6 +847,15 @@ async function createJobAssignment(input, assignedByUser) {
   };
   const { data, error } = await supabase.from('job_assignments').insert(row).select().single();
   check(error);
+
+  // Self-healing guard against the race where a holiday gets booked for this user in the
+  // instant between the check above and the insert just now: re-check after writing, and
+  // undo the assignment rather than leave someone booked on a job during their own holiday.
+  const lateConflict = await findHolidayConflict(input.userId, input.startDate, endDate);
+  if (lateConflict) {
+    await supabase.from('job_assignments').delete().eq('id', data.id);
+    throw new Error(`${assignee.name} is on holiday ${lateConflict.date} to ${lateConflict.endDate} - can't assign them for this period`);
+  }
   return getJobAssignment(data.id);
 }
 
@@ -3060,6 +3071,20 @@ async function registerUser({ name, email, password }) {
   };
   const { data, error } = await supabase.from('users').insert(row).select().single();
   check(error);
+
+  if (row.role === 'admin') {
+    // Self-healing guard against the race where two people register at the same instant
+    // while the table is still empty and both read count === 0 above: only the
+    // earliest-created admin keeps the bootstrap promotion. Any other simultaneous "first"
+    // registration gets demoted back to staff here instead of leaving two unintended admins.
+    const { data: admins, error: adminErr } = await supabase.from('users')
+      .select('id, created_at').eq('role', 'admin').order('created_at', { ascending: true });
+    check(adminErr);
+    if (admins.length > 1 && admins[0].id !== data.id) {
+      await supabase.from('users').update({ role: 'staff' }).eq('id', data.id);
+      data.role = 'staff';
+    }
+  }
   return sanitizeUser(data);
 }
 
@@ -3070,6 +3095,28 @@ async function verifyLogin(email, password) {
   }
   if (user.active === false) throw new Error('This account has been disabled - ask an admin.');
   return sanitizeUser(user);
+}
+
+// Self-service password change for a signed-in user - distinct from the "forgot password"
+// flow this app deliberately doesn't have (no email to recover through; see README), this
+// just lets someone who still knows their current password rotate it. Signs out every other
+// session for the account afterwards, same as a real password change anywhere else on the
+// web, in case the old password had already leaked.
+async function changePassword(userId, currentPassword, newPassword, currentToken) {
+  const { data: user, error } = await supabase.from('users').select('id, password_hash').eq('id', userId).maybeSingle();
+  check(error);
+  if (!user || !bcrypt.compareSync(currentPassword || '', user.password_hash)) {
+    throw new Error('Current password is incorrect');
+  }
+  if (!newPassword || newPassword.length < 6) throw new Error('New password must be at least 6 characters');
+
+  const { error: updateErr } = await supabase.from('users')
+    .update({ password_hash: bcrypt.hashSync(newPassword, 10) }).eq('id', userId);
+  check(updateErr);
+
+  const { error: sessionErr } = await supabase.from('sessions').delete()
+    .eq('user_id', userId).neq('token', currentToken || '');
+  check(sessionErr);
 }
 
 async function createSession(userId) {
@@ -3460,6 +3507,7 @@ module.exports = {
   listActivityLog,
   registerUser,
   verifyLogin,
+  changePassword,
   createSession,
   getUserBySession,
   deleteSession,

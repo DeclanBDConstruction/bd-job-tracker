@@ -9,7 +9,7 @@
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.4",
-    "archiver": "^7.0.1",
+    "archiver": "^8.0.0",
     "bcryptjs": "^3.0.3",
     "compression": "^1.8.2",
     "express": "^4.19.2",
@@ -19,6 +19,9 @@
     "otplib": "^12.0.1",
     "pdf-lib": "^1.17.1",
     "qrcode": "^1.5.4",
-    "xlsx": "https://cdn.sheetjs.com/xlsx-latest/xlsx-latest.tgz"
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  },
+  "overrides": {
+    "qs": "^6.17.2"
   }
 }
