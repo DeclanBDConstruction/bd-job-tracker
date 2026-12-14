@@ -10,7 +10,10 @@ at the same live data no matter which device or network they're on.
 
 ## First-time setup
 
-1. Install [Node.js](https://nodejs.org) (LTS version) if it isn't already installed.
+1. Install [Node.js](https://nodejs.org) **version 22 or later** if it isn't already installed -
+   the Supabase client library needs Node's native WebSocket support, which older versions
+   (including Node 20) don't have, and will crash on startup with "native WebSocket not found"
+   if you're on one.
 2. Open a terminal in this folder and run:
    ```
    npm install

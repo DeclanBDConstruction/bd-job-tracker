@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "Simple job tracker for BD Construction: Excel import, job/employee tracking, yearly reports.",
   "main": "server.js",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "start": "node server.js",
     "test": "node --test"
