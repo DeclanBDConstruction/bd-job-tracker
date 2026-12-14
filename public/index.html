@@ -770,12 +770,6 @@
           <button type="button" id="cadRedoBtn" class="cad-tool-btn" title="Redo (Ctrl+Y)">Redo</button>
           <button type="button" id="cadZoomExtentsBtn" class="cad-tool-btn" title="Zoom to fit">Zoom Extents</button>
         </div>
-        <span class="cad-toolbar-divider"></span>
-        <div class="cad-tool-group">
-          <label class="cad-snap-toggle"><input type="checkbox" id="cadGridSnapToggle" checked> Grid Snap</label>
-          <label class="cad-snap-toggle"><input type="checkbox" id="cadObjectSnapToggle" checked> Object Snap</label>
-          <label class="cad-snap-toggle" title="Constrain to horizontal/vertical (F8)"><input type="checkbox" id="cadOrthoToggle" checked> Ortho</label>
-        </div>
       </div>
       <div class="cad-body">
         <canvas id="cadCanvas"></canvas>
@@ -791,6 +785,20 @@
               <p class="empty-state">Nothing selected.</p>
             </div>
           </div>
+        </div>
+      </div>
+      <div class="cad-command-line">
+        <span class="cad-command-line-prefix">Command:</span>
+        <span id="cadCommandLineBuffer"></span>
+      </div>
+      <div class="cad-status-bar">
+        <span id="cadCoordReadout" class="cad-status-coords">0, 0</span>
+        <span class="cad-toolbar-divider"></span>
+        <div class="cad-tool-group">
+          <button type="button" id="cadGridSnapPill" class="cad-status-pill active" title="Grid Snap (F9)">Grid</button>
+          <button type="button" id="cadObjectSnapPill" class="cad-status-pill active" title="Object Snap (F3)">Osnap</button>
+          <button type="button" id="cadOrthoPill" class="cad-status-pill active" title="Ortho - constrain to horizontal/vertical (F8)">Ortho</button>
+          <button type="button" id="cadPolarPill" class="cad-status-pill" title="Polar Tracking - snap to 45&deg; increments">Polar</button>
         </div>
       </div>
     </div>

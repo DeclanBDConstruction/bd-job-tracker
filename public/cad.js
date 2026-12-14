@@ -22,10 +22,32 @@
 // All entity coordinates are real-world drawing units (per `units`), never screen pixels -
 // the world<->screen transform below is a pure view concern and is never persisted.
 
-const CAD_LAYER_PALETTE = ['#186a9c', '#b6402e', '#2f7a3a', '#b8720d', '#7a4fb0', '#009a8b', '#87156c', '#1e2733'];
+const CAD_LAYER_PALETTE = ['#186a9c', '#b6402e', '#2f7a3a', '#b8720d', '#7a4fb0', '#009a8b', '#87156c', '#5b7a99'];
 const CAD_MIN_ZOOM = 0.005;
 const CAD_MAX_ZOOM = 40;
 const CAD_DEFAULT_ZOOM = 0.2; // 1mm = 0.2px, so a 5m wall renders at 1000px
+
+// Single source of truth for the drawing area's own colors - CSS can't reach into <canvas>
+// pixels, so this is the dark-theme equivalent of the --cad-* custom properties in style.css
+// (which theme the surrounding toolbar/panel chrome instead). AutoCAD-dark-theme-inspired:
+// near-black model space, light grey crosshair/grid, cyan accents for snap/tracking feedback.
+const CAD_CANVAS_THEME = {
+  bg: '#1e1e1e',
+  grid: '#3a3a3a',
+  originCross: '#6b6b6b',
+  selection: '#5ec26a',
+  marqueeStroke: '#4da3ff',
+  marqueeFill: 'rgba(77,163,255,0.12)',
+  snapGrid: '#8a8a8a',
+  snapOrtho: '#4da3ff',
+  snapTrack: '#e0a030',
+  toolPreview: '#4da3ff',
+  measureBg: 'rgba(45,45,45,0.92)',
+  measureText: '#ffffff',
+  crosshair: 'rgba(255,255,255,0.35)',
+  gripIdle: '#186a9c',
+  gripHot: '#c0392b',
+};
 
 function cadClamp(n, min, max) {
   return Math.max(min, Math.min(max, n));
@@ -56,6 +78,7 @@ const cadState = {
   gridSnap: true,
   objectSnap: true,
   ortho: true,
+  polar: false, // 45deg increment snap, independent of ortho - see cadComputeCursorPoint
   dirty: false,
   saving: false,
   spaceDown: false,
@@ -66,7 +89,10 @@ let cadAutosaveTimer = null;
 let cadDrawPoints = []; // in-progress points for whatever draw tool is active
 let cadCursorPoint = null; // last computed { x, y, snapType, guides } cursor world position
 let cadTypedLength = ''; // dynamic-input distance buffer (digits typed while a draw tool has an anchor point)
+let cadCommandBuffer = ''; // AutoCAD-style typed command letters, only accumulated while idle (see keydown)
+let cadLastCommand = null; // last executed command key (e.g. 'line', 'erase', 'zoom') - for empty-Enter/right-click repeat
 let cadMoveDrag = null; // { anchor: {x,y}, entries: [{ id, before }] } while dragging a selection
+let cadGripDrag = null; // { entityId, grip, before } while dragging a single resize grip
 let cadMarquee = null; // { x1, y1, x2, y2 } screen-space rubber-band rectangle, while active
 const cadHistory = { undo: [], redo: [] }; // command stack - see cadPushCommand/cadUndo/cadRedo
 
@@ -501,9 +527,17 @@ function cadSetTool(tool) {
   cadState.tool = tool;
   cadDrawPoints = [];
   cadTypedLength = '';
+  // Covers both invocation paths (toolbar click and a typed command alias, which also routes
+  // through this function) with one line, rather than setting cadLastCommand separately in
+  // each - so right-click/empty-Enter "repeat last command" works no matter how a tool was
+  // last picked.
+  if (isCadDrawTool(tool)) cadLastCommand = tool;
   document.querySelectorAll('.cad-tool-btn').forEach((b) => b.classList.toggle('active', b.dataset.tool === tool));
   const canvas = document.getElementById('cadCanvas');
-  canvas.style.cursor = tool === 'pan' ? 'grab' : (tool === 'select' ? 'default' : 'crosshair');
+  // The OS cursor is hidden everywhere except Pan - cadDrawCrosshair draws a full-canvas
+  // crosshair through cadCursorPoint instead (AutoCAD convention), for Select too since this
+  // tool draws no pickbox of its own to distinguish it from a draw tool visually.
+  canvas.style.cursor = tool === 'pan' ? 'grab' : 'none';
   cadRender();
 }
 
@@ -515,9 +549,63 @@ function isCadDrawTool(tool) {
   return ['line', 'polyline', 'rectangle', 'circle', 'arc', 'text', 'dimension'].includes(tool);
 }
 
-document.getElementById('cadGridSnapToggle').addEventListener('change', (e) => { cadState.gridSnap = e.target.checked; });
-document.getElementById('cadObjectSnapToggle').addEventListener('change', (e) => { cadState.objectSnap = e.target.checked; });
-document.getElementById('cadOrthoToggle').addEventListener('change', (e) => { cadState.ortho = e.target.checked; });
+// AutoCAD command aliases, resolved from the typed command-line buffer (see the keydown
+// listener below) - mirrors the real product's shorthand for the actions this editor actually
+// supports (no copy/array/trim/etc., since there's no data-model support for those here).
+const CAD_COMMAND_ALIASES = {
+  L: 'line', LINE: 'line',
+  PL: 'polyline', POLYLINE: 'polyline',
+  REC: 'rectangle', RECTANGLE: 'rectangle',
+  C: 'circle', CIRCLE: 'circle',
+  A: 'arc', ARC: 'arc',
+  T: 'text', TEXT: 'text',
+  DIM: 'dimension', DLI: 'dimension', DIMENSION: 'dimension',
+  E: 'erase', ERASE: 'erase',
+  Z: 'zoom', ZOOM: 'zoom',
+  U: 'undo', UNDO: 'undo',
+  R: 'redo', REDO: 'redo',
+};
+
+function cadExecuteCommand(cmd) {
+  if (isCadDrawTool(cmd)) cadSetTool(cmd);
+  else if (cmd === 'erase') cadDeleteSelection();
+  else if (cmd === 'zoom') cadZoomExtents();
+  else if (cmd === 'undo') cadUndo();
+  else if (cmd === 'redo') cadRedo();
+}
+
+function cadExecuteAliasedCommand(raw) {
+  const cmd = CAD_COMMAND_ALIASES[raw];
+  if (!cmd) { toast(`Unknown command: ${raw}`, 'error'); return; }
+  cadLastCommand = cmd;
+  cadExecuteCommand(cmd);
+}
+
+// AutoCAD status-bar convention: toggle pills instead of checkboxes, kept in sync whether
+// toggled by a click here or by the F8/F9/F3 shortcuts in the keydown listener below -
+// cadSetPillState is the one place that updates a pill's visual state either way.
+function cadSetPillState(id, on) {
+  const el = document.getElementById(id);
+  el.classList.toggle('active', on);
+  el.setAttribute('aria-pressed', String(on));
+}
+
+document.getElementById('cadGridSnapPill').addEventListener('click', () => {
+  cadState.gridSnap = !cadState.gridSnap;
+  cadSetPillState('cadGridSnapPill', cadState.gridSnap);
+});
+document.getElementById('cadObjectSnapPill').addEventListener('click', () => {
+  cadState.objectSnap = !cadState.objectSnap;
+  cadSetPillState('cadObjectSnapPill', cadState.objectSnap);
+});
+document.getElementById('cadOrthoPill').addEventListener('click', () => {
+  cadState.ortho = !cadState.ortho;
+  cadSetPillState('cadOrthoPill', cadState.ortho);
+});
+document.getElementById('cadPolarPill').addEventListener('click', () => {
+  cadState.polar = !cadState.polar;
+  cadSetPillState('cadPolarPill', cadState.polar);
+});
 
 // ---------- Undo/redo command stack ----------
 // Commands store minimal diffs (an added/removed entity, or a before/after clone of just the
@@ -625,6 +713,39 @@ document.addEventListener('keydown', (e) => {
     return;
   }
 
+  // AutoCAD-style command line: only while idle (no anchor point placed), so this can never
+  // contend with the digit-entry block above for the same keystroke - cadTypedLengthApplicable
+  // already requires cadDrawPoints.length > 0, the exact opposite of this block's guard.
+  if (cadDrawPoints.length === 0) {
+    const buffer = document.getElementById('cadCommandLineBuffer');
+    if (/^[A-Za-z]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      cadCommandBuffer += e.key.toUpperCase();
+      buffer.textContent = cadCommandBuffer;
+      return;
+    }
+    if (cadCommandBuffer && e.key === 'Backspace') {
+      e.preventDefault();
+      cadCommandBuffer = cadCommandBuffer.slice(0, -1);
+      buffer.textContent = cadCommandBuffer;
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (cadCommandBuffer) cadExecuteAliasedCommand(cadCommandBuffer);
+      else if (cadLastCommand) cadExecuteCommand(cadLastCommand);
+      cadCommandBuffer = '';
+      buffer.textContent = '';
+      return;
+    }
+    if (cadCommandBuffer && e.key === 'Escape') {
+      e.preventDefault();
+      cadCommandBuffer = '';
+      buffer.textContent = '';
+      return;
+    }
+  }
+
   if (e.key === ' ' && !cadState.spaceDown) {
     cadState.spaceDown = true;
     const canvas = document.getElementById('cadCanvas');
@@ -652,15 +773,15 @@ document.addEventListener('keydown', (e) => {
   } else if (e.key === 'F8') {
     e.preventDefault();
     cadState.ortho = !cadState.ortho;
-    document.getElementById('cadOrthoToggle').checked = cadState.ortho;
+    cadSetPillState('cadOrthoPill', cadState.ortho);
   } else if (e.key === 'F9') {
     e.preventDefault();
     cadState.gridSnap = !cadState.gridSnap;
-    document.getElementById('cadGridSnapToggle').checked = cadState.gridSnap;
+    cadSetPillState('cadGridSnapPill', cadState.gridSnap);
   } else if (e.key === 'F3') {
     e.preventDefault();
     cadState.objectSnap = !cadState.objectSnap;
-    document.getElementById('cadObjectSnapToggle').checked = cadState.objectSnap;
+    cadSetPillState('cadObjectSnapPill', cadState.objectSnap);
   }
 });
 document.addEventListener('keyup', (e) => {
@@ -728,7 +849,7 @@ function cadDrawGrid(ctx, rect) {
   const endY = Math.ceil(topLeft.y / spacing) * spacing;
 
   ctx.save();
-  ctx.strokeStyle = '#d7dee6';
+  ctx.strokeStyle = CAD_CANVAS_THEME.grid;
   ctx.lineWidth = 1;
   ctx.beginPath();
   for (let x = startX; x <= endX; x += spacing) {
@@ -745,7 +866,7 @@ function cadDrawGrid(ctx, rect) {
 
   // Origin cross, so there's always a fixed reference point to orient by.
   const origin = cadWorldToScreen(0, 0);
-  ctx.strokeStyle = '#94a1ae';
+  ctx.strokeStyle = CAD_CANVAS_THEME.originCross;
   ctx.lineWidth = 1.5;
   ctx.beginPath();
   ctx.moveTo(origin.x - 10, origin.y);
@@ -762,15 +883,35 @@ function cadRender() {
   const ctx = canvas.getContext('2d');
   const rect = canvas.getBoundingClientRect();
   ctx.clearRect(0, 0, rect.width, rect.height);
-  ctx.fillStyle = '#ffffff';
+  ctx.fillStyle = CAD_CANVAS_THEME.bg;
   ctx.fillRect(0, 0, rect.width, rect.height);
   cadDrawGrid(ctx, rect);
   cadDrawEntities(ctx);
   cadDrawSelectionHighlight(ctx);
+  cadDrawGrips(ctx);
   cadDrawTrackingGuides(ctx);
   cadDrawToolPreview(ctx);
   cadDrawSnapMarker(ctx);
   cadDrawMarquee(ctx);
+  cadDrawCrosshair(ctx, rect);
+}
+
+// Full-canvas crosshair through the current cursor point (AutoCAD convention) - drawn last so
+// it's always on top. The OS cursor is set to 'none' everywhere except Pan (see cadSetTool/
+// restCursor) specifically so this is the only cursor indicator visible over the canvas.
+function cadDrawCrosshair(ctx, rect) {
+  if (!cadCursorPoint || cadState.tool === 'pan' || cadState.spaceDown || cadState.panDrag) return;
+  const s = cadWorldToScreen(cadCursorPoint.x, cadCursorPoint.y);
+  ctx.save();
+  ctx.strokeStyle = CAD_CANVAS_THEME.crosshair;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(s.x + 0.5, 0);
+  ctx.lineTo(s.x + 0.5, rect.height);
+  ctx.moveTo(0, s.y + 0.5);
+  ctx.lineTo(rect.width, s.y + 0.5);
+  ctx.stroke();
+  ctx.restore();
 }
 
 function cadDrawEntities(ctx) {
@@ -788,7 +929,7 @@ function cadDrawSelectionHighlight(ctx) {
   const scene = cadState.current.sceneData;
   for (const id of cadState.selection) {
     const ent = scene.entities.find((e) => e.id === id);
-    if (ent) cadDrawEntity(ctx, ent, '#2f7a3a', 3);
+    if (ent) cadDrawEntity(ctx, ent, CAD_CANVAS_THEME.selection, 3);
   }
 }
 
@@ -797,8 +938,8 @@ function cadDrawMarquee(ctx) {
   const x = Math.min(cadMarquee.x1, cadMarquee.x2), y = Math.min(cadMarquee.y1, cadMarquee.y2);
   const w = Math.abs(cadMarquee.x2 - cadMarquee.x1), h = Math.abs(cadMarquee.y2 - cadMarquee.y1);
   ctx.save();
-  ctx.strokeStyle = '#186a9c';
-  ctx.fillStyle = 'rgba(24,106,156,0.08)';
+  ctx.strokeStyle = CAD_CANVAS_THEME.marqueeStroke;
+  ctx.fillStyle = CAD_CANVAS_THEME.marqueeFill;
   ctx.lineWidth = 1;
   ctx.setLineDash([4, 3]);
   ctx.fillRect(x, y, w, h);
@@ -1016,6 +1157,7 @@ function cadComputeCursorPoint(screenX, screenY) {
 
   const anchor = cadState.ortho ? cadOrthoAnchor() : null;
   let lockedAxis = null; // axis held exactly at the anchor's coordinate, if ortho is constraining
+  let polarLocked = false; // true once polar tracking has pinned the cursor to a 45deg increment
   if (anchor && !(trackedAxes.has('x') && trackedAxes.has('y'))) {
     if (trackedAxes.has('x')) {
       world = { x: world.x, y: anchor.y }; lockedAxis = 'y';
@@ -1026,16 +1168,30 @@ function cadComputeCursorPoint(screenX, screenY) {
       if (Math.abs(dx) >= Math.abs(dy)) { world = { x: world.x, y: anchor.y }; lockedAxis = 'y'; }
       else { world = { x: anchor.x, y: world.y }; lockedAxis = 'x'; }
     }
+  } else if (!cadState.ortho && cadState.polar && !(trackedAxes.has('x') && trackedAxes.has('y'))) {
+    // Polar tracking (AutoCAD convention): snaps the angle from the last anchor to the
+    // nearest 45deg increment, rather than ortho's horizontal/vertical-only lock - mutually
+    // exclusive with ortho (only engages when ortho is off), reusing the same cadOrthoAnchor
+    // "what's the anchor for angle-relative logic" lookup rather than a second one.
+    const polarAnchor = cadOrthoAnchor();
+    if (polarAnchor) {
+      const rawAngle = Math.atan2(world.y - polarAnchor.y, world.x - polarAnchor.x);
+      const step = Math.PI / 4;
+      const snappedAngle = Math.round(rawAngle / step) * step;
+      const dist = Math.hypot(world.x - polarAnchor.x, world.y - polarAnchor.y);
+      world = { x: polarAnchor.x + Math.cos(snappedAngle) * dist, y: polarAnchor.y + Math.sin(snappedAngle) * dist };
+      polarLocked = true;
+    }
   }
   if (lockedAxis) trackedAxes.add(lockedAxis);
 
-  const snapType = guides.length ? 'track' : (lockedAxis ? 'ortho' : null);
+  const snapType = guides.length ? 'track' : (lockedAxis ? 'ortho' : (polarLocked ? 'polar' : null));
   if (cadState.gridSnap) {
     const spacing = cadNiceGridSpacing(cadState.view.zoom);
-    // Only round axes that aren't already pinned exactly by tracking/ortho - rounding those
-    // too could nudge them off the point they're aligned to.
-    const x = trackedAxes.has('x') ? world.x : Math.round(world.x / spacing) * spacing;
-    const y = trackedAxes.has('y') ? world.y : Math.round(world.y / spacing) * spacing;
+    // Only round axes that aren't already pinned exactly by tracking/ortho/polar - rounding
+    // those too could nudge them off the point/angle they're aligned to.
+    const x = (trackedAxes.has('x') || polarLocked) ? world.x : Math.round(world.x / spacing) * spacing;
+    const y = (trackedAxes.has('y') || polarLocked) ? world.y : Math.round(world.y / spacing) * spacing;
     return { x, y, snapType: snapType || 'grid', guides };
   }
   return { x: world.x, y: world.y, snapType, guides };
@@ -1047,15 +1203,15 @@ function cadDrawSnapMarker(ctx) {
   const type = cadCursorPoint.snapType;
   ctx.save();
   if (type === 'grid') {
-    ctx.fillStyle = '#9aa6b0';
+    ctx.fillStyle = CAD_CANVAS_THEME.snapGrid;
     ctx.beginPath();
     ctx.arc(s.x, s.y, 2, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
     return;
   }
-  if (type === 'ortho') {
-    ctx.strokeStyle = '#186a9c';
+  if (type === 'ortho' || type === 'polar') {
+    ctx.strokeStyle = CAD_CANVAS_THEME.snapOrtho;
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.moveTo(s.x - 6, s.y); ctx.lineTo(s.x + 6, s.y);
@@ -1065,7 +1221,7 @@ function cadDrawSnapMarker(ctx) {
     return;
   }
   if (type === 'track') {
-    ctx.strokeStyle = '#e08a1e';
+    ctx.strokeStyle = CAD_CANVAS_THEME.snapTrack;
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.moveTo(s.x - 6, s.y - 6); ctx.lineTo(s.x + 6, s.y + 6);
@@ -1074,7 +1230,7 @@ function cadDrawSnapMarker(ctx) {
     ctx.restore();
     return;
   }
-  ctx.strokeStyle = '#e08a1e';
+  ctx.strokeStyle = CAD_CANVAS_THEME.snapTrack;
   ctx.lineWidth = 1.5;
   const sz = 6;
   if (type === 'endpoint') {
@@ -1099,7 +1255,7 @@ function cadDrawTrackingGuides(ctx) {
   const canvas = document.getElementById('cadCanvas');
   const rect = canvas.getBoundingClientRect();
   ctx.save();
-  ctx.strokeStyle = '#e08a1e';
+  ctx.strokeStyle = CAD_CANVAS_THEME.snapTrack;
   ctx.lineWidth = 1;
   ctx.setLineDash([6, 4]);
   for (const g of cadCursorPoint.guides) {
@@ -1117,7 +1273,7 @@ function cadDrawTrackingGuides(ctx) {
     const s = cadWorldToScreen(g.from.x, g.from.y);
     ctx.beginPath();
     ctx.arc(s.x, s.y, 3, 0, Math.PI * 2);
-    ctx.fillStyle = '#e08a1e';
+    ctx.fillStyle = CAD_CANVAS_THEME.snapTrack;
     ctx.fill();
   }
   ctx.setLineDash([]);
@@ -1194,6 +1350,20 @@ function cadUnitSuffix(units) {
   if (units === 'ft') return 'ft';
   if (units === 'in') return 'in';
   return 'mm';
+}
+
+// Status-bar coordinate readout (AutoCAD convention) - same per-axis unit conversion as
+// cadFormatDimensionLength, but signed (a coordinate, not a distance) and applied to both x/y.
+function cadFormatCoordReadout(pt) {
+  if (!pt || !cadState.current) return '';
+  const units = cadState.current.sceneData.units;
+  const toDisplay = (v) => {
+    if (units === 'm') return (v / 1000).toFixed(2);
+    if (units === 'ft') return (v / 304.8).toFixed(2);
+    if (units === 'in') return (v / 25.4).toFixed(1);
+    return Math.round(v);
+  };
+  return `${toDisplay(pt.x)}, ${toDisplay(pt.y)} ${cadUnitSuffix(units)}`;
 }
 
 // Inverse of cadFormatDimensionLength - entities are always stored in mm regardless of the
@@ -1365,9 +1535,9 @@ function cadDrawMeasurementLabel(ctx, screenX, screenY, text) {
   const boxW = ctx.measureText(text).width + paddingX * 2;
   const boxH = 16 + paddingY;
   const x = screenX + 14, y = screenY + 14;
-  ctx.fillStyle = 'rgba(24,106,156,0.92)';
+  ctx.fillStyle = CAD_CANVAS_THEME.measureBg;
   ctx.fillRect(x, y, boxW, boxH);
-  ctx.fillStyle = '#ffffff';
+  ctx.fillStyle = CAD_CANVAS_THEME.measureText;
   ctx.fillText(text, x + paddingX, y + paddingY - 1);
   ctx.restore();
 }
@@ -1379,7 +1549,7 @@ function cadDrawToolPreview(ctx) {
   const zoom = cadState.view.zoom;
   const cp = cadEffectiveCursorPoint(); // typed-distance point while one's being entered, else the real cursor
   ctx.save();
-  ctx.strokeStyle = '#186a9c';
+  ctx.strokeStyle = CAD_CANVAS_THEME.toolPreview;
   ctx.lineWidth = 1.5;
   ctx.setLineDash([5, 4]);
 
@@ -1539,6 +1709,81 @@ function cadHitTestEntity(ent, worldX, worldY, worldTolerance) {
   return false;
 }
 
+// AutoCAD-style resize grips: one descriptor per editable control point, each carrying its
+// own mutator so dragging it can recompute the entity's stored fields correctly (a rectangle
+// corner isn't a free point - it has to recompute x/y/width/height from the fixed opposite
+// corner; a circle/arc quadrant mutates radius, not a raw coordinate). Deliberately excludes
+// text and polyline, matching the Properties panel's own stance that polyline reshaping isn't
+// supported (see renderCadPropertiesPanel) - text has nothing meaningful to grip-resize either.
+function cadEntityGrips(ent) {
+  if (ent.type === 'line' || ent.type === 'dimension') {
+    return [
+      { x: ent.x1, y: ent.y1, apply: (e, p) => { e.x1 = p.x; e.y1 = p.y; return e; } },
+      { x: ent.x2, y: ent.y2, apply: (e, p) => { e.x2 = p.x; e.y2 = p.y; return e; } },
+    ];
+  }
+  if (ent.type === 'rectangle') {
+    const corners = [[ent.x, ent.y], [ent.x + ent.width, ent.y], [ent.x + ent.width, ent.y + ent.height], [ent.x, ent.y + ent.height]];
+    return corners.map((c, i) => ({
+      x: c[0], y: c[1],
+      apply: (e, p) => {
+        const opp = corners[(i + 2) % 4];
+        e.x = Math.min(opp[0], p.x); e.y = Math.min(opp[1], p.y);
+        e.width = Math.abs(p.x - opp[0]); e.height = Math.abs(p.y - opp[1]);
+        return e;
+      },
+    }));
+  }
+  if (ent.type === 'circle') {
+    return [
+      { x: ent.cx, y: ent.cy, apply: (e, p) => { e.cx = p.x; e.cy = p.y; return e; } },
+      ...[[1, 0], [-1, 0], [0, 1], [0, -1]].map(([dx, dy]) => ({
+        x: ent.cx + dx * ent.radius, y: ent.cy + dy * ent.radius,
+        apply: (e, p) => { e.radius = Math.max(1, Math.hypot(p.x - e.cx, p.y - e.cy)); return e; },
+      })),
+    ];
+  }
+  if (ent.type === 'arc') {
+    return [
+      { x: ent.cx, y: ent.cy, apply: (e, p) => { e.cx = p.x; e.cy = p.y; return e; } },
+      { x: ent.cx + ent.radius * Math.cos(ent.startAngle), y: ent.cy + ent.radius * Math.sin(ent.startAngle),
+        apply: (e, p) => { e.radius = Math.hypot(p.x - e.cx, p.y - e.cy); e.startAngle = Math.atan2(p.y - e.cy, p.x - e.cx); return e; } },
+      { x: ent.cx + ent.radius * Math.cos(ent.endAngle), y: ent.cy + ent.radius * Math.sin(ent.endAngle),
+        apply: (e, p) => { e.radius = Math.hypot(p.x - e.cx, p.y - e.cy); e.endAngle = Math.atan2(p.y - e.cy, p.x - e.cx); return e; } },
+    ];
+  }
+  return [];
+}
+
+const CAD_GRIP_PIXEL_RADIUS = 8;
+
+// Nearest grip within CAD_GRIP_PIXEL_RADIUS screen pixels, or null - checked ahead of the
+// whole-entity drag in the Select tool's pointerdown so a click right on a grip edits just
+// that point instead of moving the whole shape.
+function cadFindGripAt(ent, screenX, screenY) {
+  let best = null, bestDist = CAD_GRIP_PIXEL_RADIUS;
+  for (const grip of cadEntityGrips(ent)) {
+    const s = cadWorldToScreen(grip.x, grip.y);
+    const dist = Math.hypot(s.x - screenX, s.y - screenY);
+    if (dist <= bestDist) { best = grip; bestDist = dist; }
+  }
+  return best;
+}
+
+function cadDrawGrips(ctx) {
+  if (!cadState.current || cadState.selection.length !== 1) return;
+  const ent = cadFindEntityById(cadState.selection[0]);
+  if (!ent) return;
+  const sz = 4;
+  ctx.save();
+  for (const grip of cadEntityGrips(ent)) {
+    const s = cadWorldToScreen(grip.x, grip.y);
+    ctx.fillStyle = (cadGripDrag && cadGripDrag.grip === grip) ? CAD_CANVAS_THEME.gripHot : CAD_CANVAS_THEME.gripIdle;
+    ctx.fillRect(s.x - sz, s.y - sz, sz * 2, sz * 2);
+  }
+  ctx.restore();
+}
+
 function cadFindEntityAt(screenX, screenY) {
   const scene = cadState.current.sceneData;
   const layerById = new Map(scene.layers.map((l) => [l.id, l]));
@@ -1647,7 +1892,7 @@ document.getElementById('cadZoomExtentsBtn').addEventListener('click', cadZoomEx
   }
 
   function restCursor() {
-    canvas.style.cursor = cadState.tool === 'pan' ? 'grab' : (cadState.tool === 'select' ? 'default' : 'crosshair');
+    canvas.style.cursor = cadState.tool === 'pan' ? 'grab' : 'none';
   }
 
   let cadPointerDownPos = null;
@@ -1667,6 +1912,21 @@ document.getElementById('cadZoomExtentsBtn').addEventListener('click', cadZoomEx
       canvas.setPointerCapture(e.pointerId);
       const rect = canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+
+      // Grips pre-empt the whole-entity drag below: only ever checked with exactly one
+      // entity already selected, and only within a tight pixel radius of one of its grips -
+      // any other click (0/2+ selected, or outside grip radius) falls through unchanged to
+      // cadFindEntityAt, so today's whole-entity move is unaffected.
+      if (cadState.selection.length === 1) {
+        const selected = cadFindEntityById(cadState.selection[0]);
+        const grip = selected && cadFindGripAt(selected, sx, sy);
+        if (grip) {
+          cadGripDrag = { entityId: selected.id, grip, before: cadCloneEntity(selected) };
+          cadRender();
+          return;
+        }
+      }
+
       const hit = cadFindEntityAt(sx, sy);
       if (hit) {
         if (!cadState.selection.includes(hit.id)) {
@@ -1696,6 +1956,13 @@ document.getElementById('cadZoomExtentsBtn').addEventListener('click', cadZoomEx
   canvas.addEventListener('pointermove', (e) => {
     if (!cadState.current) return;
 
+    // Cursor/snap tracking, hoisted ahead of the pan/move/marquee branches below (each of
+    // which used to `return` before this ever ran) so the status-bar coordinate readout - and
+    // the crosshair that tracks cadCursorPoint - stay live no matter what's being dragged.
+    const rect = canvas.getBoundingClientRect();
+    cadCursorPoint = cadComputeCursorPoint(e.clientX - rect.left, e.clientY - rect.top);
+    document.getElementById('cadCoordReadout').textContent = cadFormatCoordReadout(cadCursorPoint);
+
     if (cadState.panDrag) {
       cadState.view.panX = cadState.panDrag.startPanX + (e.clientX - cadState.panDrag.startScreenX);
       cadState.view.panY = cadState.panDrag.startPanY + (e.clientY - cadState.panDrag.startScreenY);
@@ -1703,7 +1970,18 @@ document.getElementById('cadZoomExtentsBtn').addEventListener('click', cadZoomEx
       return;
     }
 
-    const rect = canvas.getBoundingClientRect();
+    if (cadGripDrag) {
+      // Always recompute from the original `before` clone plus the current (snapped) cursor
+      // point, never mutate cumulatively - same idiom cadMoveDrag already uses below, so a
+      // grip drag can't drift from repeated incremental application. Reuses the full snap
+      // engine (cadCursorPoint, computed above) so a dragged grip can snap to another
+      // entity's endpoint, same as placing a point with a draw tool.
+      const scene = cadState.current.sceneData;
+      const idx = scene.entities.findIndex((ent) => ent.id === cadGripDrag.entityId);
+      if (idx !== -1) scene.entities[idx] = cadGripDrag.grip.apply(cadCloneEntity(cadGripDrag.before), cadCursorPoint);
+      cadRender();
+      return;
+    }
 
     if (cadMoveDrag) {
       const world = cadScreenToWorld(e.clientX - rect.left, e.clientY - rect.top);
@@ -1724,9 +2002,11 @@ document.getElementById('cadZoomExtentsBtn').addEventListener('click', cadZoomEx
       return;
     }
 
-    // Cursor/snap tracking + live tool-preview.
-    cadCursorPoint = cadComputeCursorPoint(e.clientX - rect.left, e.clientY - rect.top);
-    if (isCadDrawTool(cadState.tool)) cadRender();
+    // Renders on every move now (not just while a draw tool is active) so the crosshair
+    // tracks the mouse in Select/Pan too - a deliberate change from "render on demand" to
+    // "render on every mouse move," acceptable given scenes are hundreds, not tens of
+    // thousands, of entities (see the sizing note on cadCollectSnapCandidates).
+    cadRender();
   });
 
   // A tap/click that didn't move (beyond a small jitter tolerance) commits a draw-tool
@@ -1737,6 +2017,25 @@ document.getElementById('cadZoomExtentsBtn').addEventListener('click', cadZoomEx
       cadState.panDrag = null;
       restCursor();
       cadPointerDownPos = null;
+      return;
+    }
+
+    if (cadGripDrag) {
+      const rect = canvas.getBoundingClientRect();
+      const finalPoint = cadComputeCursorPoint(e.clientX - rect.left, e.clientY - rect.top);
+      const scene = cadState.current.sceneData;
+      const idx = scene.entities.findIndex((ent) => ent.id === cadGripDrag.entityId);
+      if (idx !== -1) {
+        const after = cadGripDrag.grip.apply(cadCloneEntity(cadGripDrag.before), finalPoint);
+        scene.entities[idx] = after;
+        // Same commit shape cadCommitPropertyEdit already produces for a Properties-panel
+        // edit, so undo/redo needs no changes at all for this new way of editing geometry.
+        cadPushCommand({ type: 'edit', changes: [{ id: cadGripDrag.entityId, before: cadGripDrag.before, after }] });
+        cadMarkDirty();
+      }
+      cadGripDrag = null;
+      renderCadPropertiesPanel();
+      cadRender();
       return;
     }
 
@@ -1784,9 +2083,19 @@ document.getElementById('cadZoomExtentsBtn').addEventListener('click', cadZoomEx
     if (!e.isPrimary) return;
     cadState.panDrag = null;
     cadMoveDrag = null;
+    cadGripDrag = null;
     cadMarquee = null;
     cadPointerDownPos = null;
     restCursor();
+    cadRender();
+  });
+
+  // The crosshair/coordinate-readout should disappear rather than freeze at a stale position
+  // once the mouse actually leaves the canvas - pointer capture during an active pan/move/
+  // marquee drag keeps events targeting this element regardless, so this never fires mid-drag.
+  canvas.addEventListener('pointerleave', () => {
+    cadCursorPoint = null;
+    document.getElementById('cadCoordReadout').textContent = '';
     cadRender();
   });
 
@@ -1797,5 +2106,9 @@ document.getElementById('cadZoomExtentsBtn').addEventListener('click', cadZoomEx
   canvas.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     if (cadState.tool === 'polyline' && cadDrawPoints.length) cadCommitPolyline();
+    // AutoCAD convention: right-click when idle repeats whatever ran last, same as an
+    // empty-Enter on the command line - mutually exclusive with the polyline-finish case
+    // above since that only applies when cadDrawPoints.length is non-zero.
+    else if (cadDrawPoints.length === 0 && cadLastCommand) cadExecuteCommand(cadLastCommand);
   });
 })();
