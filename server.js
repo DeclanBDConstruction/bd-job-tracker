@@ -187,16 +187,19 @@ function logDocumentUpload(user, jobRef, jobId, category, doc) {
 app.use(express.json({ limit: '2mb' }));
 // Phones (and some carrier/office networks) cache static JS/HTML far more aggressively
 // than "max-age=0" implies in practice, so people were stuck on stale nav markup/JS
-// after a deploy even after a manual refresh. no-store forces every request for the actual
-// app shell to fetch the current file instead of trusting a cached copy.
+// after a deploy even after a manual refresh. no-cache forces a revalidation request for the
+// app shell on every load instead of trusting a cached copy outright - but (unlike no-store)
+// still lets the browser cache the file and send it as a conditional GET (If-None-Match, from
+// the ETag express.static already sets), so an unchanged file comes back as a tiny 304 instead
+// of re-transferring the full ~320KB app.js + ~100KB style.css on every single page load.
 // Everything else (photos, icons, the vendor QR library) doesn't change on every deploy and
-// never needs that - forcing no-store on those too meant every single page load re-downloaded
+// never needs even that - forcing no-store on those too meant every single page load re-downloaded
 // ~1.8MB of images/vendor JS from scratch, every time, which is a big chunk of why the app
 // felt slow (especially over mobile data on site, see README). Those get a real cache instead.
 const NO_CACHE_RE = /\.(html|js|css|json)$/i;
 app.use(express.static(path.join(__dirname, 'public'), {
   setHeaders: (res, filePath) => {
-    res.set('Cache-Control', NO_CACHE_RE.test(filePath) ? 'no-store' : 'public, max-age=604800');
+    res.set('Cache-Control', NO_CACHE_RE.test(filePath) ? 'no-cache' : 'public, max-age=604800');
   },
 }));
 
