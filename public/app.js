@@ -1941,6 +1941,11 @@ document.querySelector('#employeesTable tbody').addEventListener('click', async 
 
 async function openMyProfileModal() {
   renderMyProfile();
+  // Starts collapsed every time rather than remembering last state - the picker grids
+  // (border/background swatches, GIF upload) make this modal noticeably longer, and most
+  // visits here are just to check/update a photo or qualification, not re-theme the card.
+  document.getElementById('profileCustomiseSection').hidden = true;
+  document.getElementById('profileCustomiseToggleBtn').textContent = 'Edit';
   document.getElementById('myProfileModal').hidden = false;
   try {
     const profile = await api(`/api/users/${state.currentUser.id}/profile`);
@@ -2115,6 +2120,12 @@ document.getElementById('myProfileBtn').addEventListener('click', () => openMyPr
 
 document.getElementById('myProfileModalCloseBtn').addEventListener('click', () => {
   document.getElementById('myProfileModal').hidden = true;
+});
+
+document.getElementById('profileCustomiseToggleBtn').addEventListener('click', (e) => {
+  const section = document.getElementById('profileCustomiseSection');
+  section.hidden = !section.hidden;
+  e.target.textContent = section.hidden ? 'Edit' : 'Done';
 });
 
 function qualificationExpiryCell(q) {

@@ -694,6 +694,14 @@ body.modal-scroll-locked {
 .profile-gif-upload .hint { flex-basis: 100%; margin: 0 0 4px; }
 .profile-gif-upload input[type="text"] { max-width: 220px; }
 
+.profile-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.profile-section-header h3 { margin: 0; }
+
 .profile-style-picker-wrap { margin: 8px 0 16px; }
 .profile-style-categories { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
 .profile-style-category-btn {
@@ -714,6 +722,7 @@ body.modal-scroll-locked {
   gap: 8px;
   max-height: 168px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 4px 2px;
 }
 /* Scene swatches show a real crop of the scene's own art (not a flat hue chip) plus a small
@@ -1494,6 +1503,10 @@ button:disabled {
   justify-content: center;
   padding: 40px 16px;
   overflow-y: auto;
+  /* Without this, iOS Safari can "chain" a scroll gesture that hits the top/bottom of
+     this modal into whatever's behind/around it instead of just stopping - which feels
+     like getting stuck partway down with no way to scroll back up to Close. */
+  overscroll-behavior: contain;
   animation: overlayIn 0.15s ease;
 }
 
