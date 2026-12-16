@@ -3432,7 +3432,13 @@ button:disabled {
 
   .data-table th, .data-table td { padding: 10px 8px; font-size: 12px; }
 
-  .modal-overlay { padding: 16px 8px; align-items: center; }
+  /* align-items: flex-start, not center - .modal-overlay is the scroll container, and
+     centering a flex child taller than it makes the browser treat part of the item's top
+     as unreachable "negative" overflow: scrollTop 0 no longer corresponds to the actual
+     top of the modal, so scrolling down crops/loses it with no way to scroll back to it.
+     A short modal still ends up visually centered either way (it just has room to spare
+     above and below), so this only changes behaviour for the tall ones. */
+  .modal-overlay { padding: 16px 8px; align-items: flex-start; }
   .modal { padding: 18px; }
   .modal-actions { flex-direction: column-reverse; }
   .modal-actions button { width: 100%; }
