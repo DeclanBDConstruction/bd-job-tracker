@@ -54,6 +54,15 @@ body {
   line-height: 1.45;
 }
 
+/* Applied by updateModalScrollLock() in app.js while any modal is open - see its comment
+   there for why plain overflow:hidden on its own isn't enough on iOS Safari. */
+body.modal-scroll-locked {
+  position: fixed;
+  left: 0;
+  right: 0;
+  overflow: hidden;
+}
+
 /* ---------- Splash screen ---------- */
 
 .splash {

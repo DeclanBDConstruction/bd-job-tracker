@@ -7147,12 +7147,34 @@ function updateModalStackDimming() {
   visible.slice(0, -1).forEach((m) => m.classList.add('modal-stack-behind'));
 }
 
+// Pins the page in place behind whichever modal(s) are open. Plain `overflow:hidden` on
+// body isn't reliably honoured by iOS Safari for touch-scroll, so a swipe that starts over
+// a modal - especially one whose own content happens to fit without overflowing, like the
+// My Profile card - can fall through and scroll the page behind it instead, which reads as
+// the modal "not moving". `position:fixed` with the scroll position preserved as a negative
+// `top` is the standard workaround; restored exactly on close so the page doesn't jump.
+let modalScrollLockY = 0;
+function updateModalScrollLock() {
+  const anyOpen = visibleModals().length > 0;
+  const isLocked = document.body.classList.contains('modal-scroll-locked');
+  if (anyOpen && !isLocked) {
+    modalScrollLockY = window.scrollY;
+    document.body.style.top = -modalScrollLockY + 'px';
+    document.body.classList.add('modal-scroll-locked');
+  } else if (!anyOpen && isLocked) {
+    document.body.classList.remove('modal-scroll-locked');
+    document.body.style.top = '';
+    window.scrollTo(0, modalScrollLockY);
+  }
+}
+
 document.querySelectorAll('.modal-overlay').forEach((modal) => {
   modal.setAttribute('role', 'dialog');
   modal.setAttribute('aria-modal', 'true');
   modal.tabIndex = -1; // fallback focus target if a modal ever has nothing focusable inside
   new MutationObserver(() => {
     updateModalStackDimming();
+    updateModalScrollLock();
     if (!modal.hidden) {
       const focusables = focusableElements(modal);
       (focusables[0] || modal).focus({ preventScroll: true });
