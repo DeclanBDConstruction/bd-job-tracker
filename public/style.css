@@ -909,7 +909,7 @@ body {
   z-index: 50;
 }
 
-.tab-group.open .tab-group-menu {
+.tab-group-menu.menu-open {
   display: flex;
 }
 

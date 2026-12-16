@@ -747,24 +747,42 @@ document.getElementById('changePasswordForm').addEventListener('submit', async (
 
 // ---------- Tabs ----------
 
+// Visibility lives on the menu itself (.menu-open), not on an ancestor .tab-group.open -
+// that's what lets positionTabGroupMenu() below temporarily re-parent the menu to <body>
+// on phones without losing track of who's open or where it came from.
 function closeTabGroups() {
-  document.querySelectorAll('.tab-group.open').forEach((g) => {
-    g.classList.remove('open');
-    const menu = g.querySelector('.tab-group-menu');
+  document.querySelectorAll('.tab-group-menu.menu-open').forEach((menu) => {
+    menu.classList.remove('menu-open');
+    const group = menu._homeGroup || menu.closest('.tab-group');
+    if (group) group.classList.remove('open');
+    if (menu._homeParent && menu.parentNode !== menu._homeParent) {
+      menu._homeParent.appendChild(menu);
+    }
     menu.style.position = '';
     menu.style.top = '';
     menu.style.left = '';
   });
 }
 
-// On phones the tab bar scrolls horizontally instead of wrapping (see the 720px media
-// query in style.css), which means it has to clip vertical overflow too - a dropdown
-// menu opening below it would otherwise get cut off and look like it did nothing. So
-// on narrow screens we switch the menu to viewport-fixed positioning, computed from
-// the button's on-screen location, which escapes that clipping entirely.
-function positionTabGroupMenu(group) {
-  const menu = group.querySelector('.tab-group-menu');
+// On phones the main tab bar scrolls horizontally instead of wrapping (see the 720px
+// media query in style.css), which means it has to clip vertical overflow too - a dropdown
+// menu opening below it would otherwise get cut off. Computing viewport-fixed coordinates
+// isn't enough to escape that on real iOS Safari: a position:fixed descendant of a
+// touch-scrolling container can end up fixed to that container instead of the viewport
+// (a long-standing WebKit quirk that doesn't show up in desktop devtools emulation), so
+// the dropdown still rendered clipped/invisible despite the math being correct. Actually
+// re-parenting the menu to <body> while it's open sidesteps that ancestor entirely, rather
+// than depending on it behaving. Scoped to menus inside the scrolling #mainTabsNav - the
+// CAD editor's export dropdown reuses this same markup/JS but its toolbar wraps instead of
+// scrolling, so it was never clipped and doesn't need (or want - it'd lose its dark-theme
+// `.cad-export-menu .tab-group-menu` styling) to be moved.
+function positionTabGroupMenu(group, menu) {
   if (window.innerWidth > 720) return;
+  if (group.closest('#mainTabsNav')) {
+    menu._homeParent = menu.parentNode;
+    menu._homeGroup = group;
+    document.body.appendChild(menu);
+  }
   const rect = group.querySelector('.tab-group-btn').getBoundingClientRect();
   const menuWidth = Math.max(menu.offsetWidth, 180);
   const left = Math.max(8, Math.min(rect.left, window.innerWidth - menuWidth - 8));
@@ -825,11 +843,13 @@ document.querySelectorAll('.tab-group-btn').forEach((btn) => {
   btn.addEventListener('click', (e) => {
     e.stopPropagation();
     const group = btn.closest('.tab-group');
-    const wasOpen = group.classList.contains('open');
+    const menu = group.querySelector('.tab-group-menu');
+    const wasOpen = menu.classList.contains('menu-open');
     closeTabGroups();
     if (!wasOpen) {
       group.classList.add('open');
-      positionTabGroupMenu(group);
+      menu.classList.add('menu-open');
+      positionTabGroupMenu(group, menu);
     }
   });
 });
@@ -841,10 +861,10 @@ document.addEventListener('click', () => closeTabGroups());
 // open-time, which can end up stale or off-screen - recompute it live, or just close it once
 // it's wide enough that positionTabGroupMenu no longer applies fixed positioning at all.
 window.addEventListener('resize', () => {
-  const openGroup = document.querySelector('.tab-group.open');
-  if (!openGroup) return;
+  const openMenu = document.querySelector('.tab-group-menu.menu-open');
+  if (!openMenu) return;
   if (window.innerWidth > 720) { closeTabGroups(); return; }
-  positionTabGroupMenu(openGroup);
+  positionTabGroupMenu(openMenu._homeGroup || openMenu.closest('.tab-group'), openMenu);
 });
 
 document.getElementById('logoHomeBtn').addEventListener('click', () => goToTab('home'));
