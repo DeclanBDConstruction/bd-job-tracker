@@ -9,6 +9,8 @@
 <meta name="theme-color" content="#186a9c">
 <link rel="icon" href="assets/icon-512.png" type="image/png">
 <link rel="apple-touch-icon" href="assets/logo-mark.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 
 <!-- Open Graph / link preview (SharePoint, Teams, Outlook, etc.) -->
 <meta property="og:title" content="BD Construction — Job Tracker">
@@ -826,10 +828,12 @@
           <input type="number" id="newFireDoorPrice" placeholder="Price (£)" step="0.01" min="0">
           <button type="button" id="addFireDoorItemBtn" class="primary">+ Add</button>
         </div>
-        <table class="data-table" id="fireDoorCatalogTable">
-          <thead><tr><th>Category</th><th>Item</th><th>Price</th><th></th></tr></thead>
-          <tbody></tbody>
-        </table>
+        <div class="table-scroll">
+          <table class="data-table" id="fireDoorCatalogTable">
+            <thead><tr><th>Category</th><th>Item</th><th>Price</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
       </div>
 
       <div class="fire-door-quote-builder">
@@ -858,10 +862,12 @@
         </div>
 
         <h3>Saved Quotes</h3>
-        <table class="data-table" id="fireDoorQuotesTable">
-          <thead><tr><th>Client</th><th>Date</th><th>Total</th><th></th></tr></thead>
-          <tbody></tbody>
-        </table>
+        <div class="table-scroll">
+          <table class="data-table" id="fireDoorQuotesTable">
+            <thead><tr><th>Client</th><th>Date</th><th>Total</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
       </div>
     </div>
   </section>
@@ -872,10 +878,12 @@
       <h2>Admin</h2>
     </div>
     <p class="hint">Set each account's role — Admin (full access, can delete jobs and manage the employee list), Staff (general office access), Surveyor (office access plus quoting rights), or Installation/Manufacturing Operative (no office access yet). Link each account to the matching employee so their Yearly Report shows only their own figures — this happens automatically at sign-up when the name matches, but you can fix it here if it didn't (or the account was created before this existed).</p>
-    <table class="data-table" id="adminUsersTable">
-      <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Linked Employee</th><th>Client Link</th><th>Account</th><th>Two-Factor</th></tr></thead>
-      <tbody></tbody>
-    </table>
+    <div class="table-scroll">
+      <table class="data-table" id="adminUsersTable">
+        <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Linked Employee</th><th>Client Link</th><th>Account</th><th>Two-Factor</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
     <datalist id="adminClientNameOptions"></datalist>
   </section>
 
